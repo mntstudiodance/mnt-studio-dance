@@ -462,7 +462,19 @@ function publicHolidayLabel(dateStr) {
   return h ? h.label : null;
 }
 
+// Tarif horaire spécial (facultatif) d'un professeur pour un cours précis : teacher.courseRates[courseId].
+// Retourne 0 s'il n'y en a pas (le tarif standard s'applique alors).
+function specialHourlyRate(teacher, course) {
+  const v = Number(teacher?.courseRates?.[course.id]);
+  return v > 0 ? v : 0;
+}
+
 function rateForCourse(teacher, course) {
+  const special = specialHourlyRate(teacher, course);
+  if (special > 0) {
+    // Tarif horaire × durée du cours (60 min par défaut), arrondi au centime.
+    return Math.round(special * ((Number(course.duration) || 60) / 60) * 100) / 100;
+  }
   const th = Number(teacher.tarifHeure) || 0;
   const thd = Number(teacher.tarifHeureEtDemi) || 0;
   if (course.duration === 90) return thd;
@@ -3031,6 +3043,22 @@ function centsEuro(n) {
 
 function TariffsPanel({ data, setData, readOnly }) {
   const [open, setOpen] = useState(false);
+  const [specialOpenId, setSpecialOpenId] = useState(null);
+
+  // Ajoute / modifie / retire le tarif horaire spécial d'un cours pour un professeur.
+  // Les autres champs du professeur (tarifs standards, indemnité…) sont conservés tels quels.
+  const updateCourseRate = (teacherId, courseId, value) => {
+    setData({
+      ...data,
+      teachers: data.teachers.map((t) => {
+        if (t.id !== teacherId) return t;
+        const rates = { ...(t.courseRates || {}) };
+        if (value > 0) rates[courseId] = value;
+        else delete rates[courseId];
+        return { ...t, courseRates: rates };
+      }),
+    });
+  };
 
   const updateTarif = (teacherId, field, value) => {
     setData({
@@ -3053,8 +3081,12 @@ function TariffsPanel({ data, setData, readOnly }) {
             <span>Tarif cours 1h30</span>
             <span>Indemnité fixe / mois</span>
           </div>
-          {sortTeachers(data.teachers).map((t) => (
-            <div key={t.id} className="grid grid-cols-1 items-center gap-2 rounded-md border border-white/10 bg-[#100D18] p-2 sm:grid-cols-[1fr_140px_140px_170px]">
+          {sortTeachers(data.teachers).map((t) => {
+            const teacherCourses = data.courses.filter((c) => courseHasTeacher(c, t.id));
+            const specialCount = teacherCourses.filter((c) => specialHourlyRate(t, c) > 0).length;
+            return (
+            <div key={t.id} className="space-y-1">
+            <div className="grid grid-cols-1 items-center gap-2 rounded-md border border-white/10 bg-[#100D18] p-2 sm:grid-cols-[1fr_140px_140px_170px]">
               <span className="text-sm">{t.name}</span>
               <div className="relative">
                 <input
@@ -3096,7 +3128,60 @@ function TariffsPanel({ data, setData, readOnly }) {
                 <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-[#5D5670]">€</span>
               </div>
             </div>
-          ))}
+            {teacherCourses.length > 0 && (
+              <div className="px-2">
+                <button
+                  onClick={() => setSpecialOpenId(specialOpenId === t.id ? null : t.id)}
+                  className="flex items-center gap-1 text-xs text-[#A79FC0] hover:text-[#F5F1FA]"
+                >
+                  {specialOpenId === t.id ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  Tarif horaire spécial par cours
+                  {specialCount > 0 && <span className="ml-1 rounded-full bg-[#A855F7]/20 px-1.5 text-[10px] text-[#C084FC]">{specialCount}</span>}
+                </button>
+                {specialOpenId === t.id && (
+                  <div className="mt-2 space-y-2 rounded-md border border-white/10 bg-[#100D18] p-2">
+                    <p className="text-[11px] text-[#5D5670]">
+                      Laissez vide pour appliquer le tarif habituel du professeur. Le tarif saisi est un tarif horaire : il est multiplié par la
+                      durée du cours.
+                    </p>
+                    {teacherCourses.map((c) => {
+                      const special = specialHourlyRate(t, c);
+                      const standard = rateForCourse({ ...t, courseRates: {} }, c);
+                      return (
+                        <div key={c.id} className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[1fr_140px_190px]">
+                          <span className="text-xs">
+                            {c.name} <span className="text-[#5D5670]">· {c.day} {c.time} · {durationLabel(c.duration)}</span>
+                          </span>
+                          <div className="relative">
+                            <input
+                              className={inputCls + " !py-1.5 pr-12"}
+                              type="number"
+                              min="0"
+                              step="0.5"
+                              value={t.courseRates?.[c.id] || ""}
+                              placeholder="Standard"
+                              disabled={readOnly}
+                              onChange={(e) => updateCourseRate(t.id, c.id, e.target.value === "" ? 0 : Number(e.target.value))}
+                            />
+                            <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-[#5D5670]">€/h</span>
+                          </div>
+                          <span className="text-[11px] text-[#A79FC0]">
+                            {special > 0 ? (
+                              <span className="text-[#C084FC]">= {centsEuro(rateForCourse(t, c))} par séance</span>
+                            ) : (
+                              <>Standard : {centsEuro(standard)} par séance</>
+                            )}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+            </div>
+            );
+          })}
           {data.teachers.length === 0 && <p className="text-sm text-[#5D5670]">Aucun professeur enregistré.</p>}
           <p className="pt-1 text-xs text-[#5D5670]">
             L'indemnité fixe est ajoutée une seule fois au total du mois pour ce professeur, quel que soit le nombre de semaines
@@ -3312,7 +3397,12 @@ function TeacherPayrollCard({ data, setData, teacher, year, month, readOnly }) {
                     </span>
                     <div className="text-xs text-[#5D5670]">{course.day}</div>
                   </td>
-                  <td className="py-2 pr-3 text-[#A79FC0]">{centsEuro(rateForCourse(teacher, course))}</td>
+                  <td className="py-2 pr-3 text-[#A79FC0]">
+                    {centsEuro(rateForCourse(teacher, course))}
+                    {specialHourlyRate(teacher, course) > 0 && (
+                      <div className="text-[10px] text-[#C084FC]">tarif spécial · {specialHourlyRate(teacher, course)} €/h</div>
+                    )}
+                  </td>
                   {cells.map((cell, i) => (
                     <td key={i} className="py-2 px-2 text-right">
                       {cell.status === "none" ? (
@@ -3441,7 +3531,7 @@ function PayrollView({ data, setData, readOnly }) {
             ({ course, cells, total }) => `
             <tr>
               <td>${course.name} (${course.day})</td>
-              <td>${centsEuro(rateForCourse(t, course))}</td>
+              <td>${centsEuro(rateForCourse(t, course))}${specialHourlyRate(t, course) > 0 ? " (tarif spécial)" : ""}</td>
               ${cells.map((c) => `<td>${payrollCellDisplay(c)}</td>`).join("")}
               <td><strong>${centsEuro(total)}</strong></td>
             </tr>`
