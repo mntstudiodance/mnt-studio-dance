@@ -1258,6 +1258,9 @@ function AdminApp({ data, setData, onLogout, actorOverride }) {
   const nav = [
     { key: "students", label: "Élèves", icon: <Users size={16} /> },
     { key: "unpaid", label: "Impayés en cours", icon: <AlertTriangle size={16} /> },
+    { key: "pending", label: "En attente de règlement", icon: <Clock size={16} /> },
+    { key: "partial", label: "Paiement incomplet", icon: <Wallet size={16} /> },
+    { key: "trial", label: "Cours d'essai", icon: <Sparkles size={16} /> },
     { key: "roll", label: "Faire l'appel", icon: <CalendarDays size={16} /> },
     { key: "dashboard", label: "Tableau de bord", icon: <LayoutDashboard size={16} /> },
     { key: "statistics", label: "Statistiques", icon: <BarChart3 size={16} /> },
@@ -1286,6 +1289,9 @@ function AdminApp({ data, setData, onLogout, actorOverride }) {
   const titles = {
     students: ["Élèves", "Annuaire des élèves et de leurs cours"],
     unpaid: ["Impayés en cours", "Élèves en statut « Impayé »"],
+    pending: ["En attente de règlement", "Élèves en statut « En attente de règlement »"],
+    partial: ["Paiement incomplet", "Élèves en statut « Paiement incomplet »"],
+    trial: ["Cours d'essai", "Élèves en statut « Cours d'essai »"],
     roll: ["Faire l'appel", "Prendre les présences de n'importe quel cours, sur les 3 sites"],
     dashboard: ["Tableau de bord", "Vue d'ensemble des 3 sites"],
     statistics: ["Statistiques", "Vue d'analyse : remplissage, présence, statuts, absences, masse salariale"],
@@ -1303,7 +1309,10 @@ function AdminApp({ data, setData, onLogout, actorOverride }) {
   return (
     <Shell title={titles[page][0]} subtitle={titles[page][1]} nav={nav} active={page} onNav={setPage} onLogout={onLogout}>
       {page === "students" && <ManageStudents data={data} setData={setData} />}
-      {page === "unpaid" && <UnpaidStudentsView data={data} setData={setData} canEditComment={!isStaffActingAsAdmin} />}
+      {page === "unpaid" && <UnpaidStudentsView data={data} setData={setData} canEditComment />}
+      {page === "pending" && <UnpaidStudentsView data={data} setData={setData} canEditComment statutKey="attente_reglement" />}
+      {page === "partial" && <UnpaidStudentsView data={data} setData={setData} canEditComment statutKey="paiement_incomplet" />}
+      {page === "trial" && <UnpaidStudentsView data={data} setData={setData} canEditComment statutKey="en_cours" />}
       {page === "roll" && (
         <TakeRoll
           data={data}
@@ -2944,8 +2953,12 @@ function TransmittedNotesAdmin({ data, setData }) {
 
 /* -------------------------------- IMPAYÉS ----------------------------------- */
 
-function UnpaidStudentsView({ data, setData, readOnly, canEditComment = false }) {
-  const unpaid = sortStudents(data.students.filter((s) => s.statut === "impaye"));
+// Liste des élèves d'un statut donné (impayé par défaut ; aussi utilisée pour en attente de règlement,
+// paiement incomplet et cours d'essai).
+function UnpaidStudentsView({ data, setData, readOnly, canEditComment = false, statutKey = "impaye" }) {
+  const info = statutInfo(statutKey);
+  const StatutIcon = { impaye: AlertTriangle, attente_reglement: Clock, paiement_incomplet: Wallet, en_cours: Sparkles }[statutKey] || AlertTriangle;
+  const unpaid = sortStudents(data.students.filter((s) => s.statut === statutKey));
 
   const updateStatut = (studentId, newStatut) => {
     if (readOnly) return;
@@ -2963,9 +2976,12 @@ function UnpaidStudentsView({ data, setData, readOnly, canEditComment = false })
 
   return (
     <div className="space-y-5">
-      <div className="flex items-center gap-2 rounded-lg border border-[#FF6B6B]/30 bg-[#FF6B6B]/10 px-4 py-3 text-sm text-[#FF6B6B]">
-        <AlertTriangle size={16} />
-        {unpaid.length} élève{unpaid.length > 1 ? "s" : ""} actuellement en statut Impayé
+      <div
+        className="flex items-center gap-2 rounded-lg border px-4 py-3 text-sm"
+        style={{ color: info.color, borderColor: info.color + "4D", backgroundColor: info.color + "1A" }}
+      >
+        <StatutIcon size={16} />
+        {unpaid.length} élève{unpaid.length > 1 ? "s" : ""} actuellement en statut {info.label}
       </div>
 
       <div className="space-y-2">
@@ -3029,7 +3045,7 @@ function UnpaidStudentsView({ data, setData, readOnly, canEditComment = false })
             )}
           </Card>
         ))}
-        {unpaid.length === 0 && <p className="text-sm text-[#5D5670]">Aucun élève en statut Impayé actuellement.</p>}
+        {unpaid.length === 0 && <p className="text-sm text-[#5D5670]">Aucun élève en statut {info.label} actuellement.</p>}
       </div>
     </div>
   );
