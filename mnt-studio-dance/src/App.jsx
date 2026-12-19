@@ -2362,16 +2362,8 @@ function ManageStudents({ data, setData, readOnly, showAttendanceStats = true })
             {showAttendanceStats && statsOpenId === s.id && (
               <div className="mt-3 border-t border-white/10 pt-3">
                 <span className="mb-2 block text-[11px] uppercase tracking-[0.14em] text-[#A79FC0]">Présence par cours</span>
-                {studentAttendanceByCourse(data, s).map(({ course, present, absent, total, rate }) => (
-                  <StatBar
-                    key={course.id}
-                    label={`${course.name} (${course.day})`}
-                    value={rate ?? 0}
-                    max={100}
-                    color={course.color}
-                    displayValue={rate === null ? "—" : `${rate}%`}
-                    sub={total ? `${present} présence(s) · ${absent} absence(s) sur ${total} appel(s)` : "Pas encore d'appel enregistré"}
-                  />
+                {studentAttendanceByCourse(data, s).map((row) => (
+                  <StudentCourseAttendance key={row.course.id} {...row} />
                 ))}
                 {(!s.courseIds || s.courseIds.length === 0) && <p className="text-sm text-[#5D5670]">Aucun cours assigné.</p>}
               </div>
@@ -3496,8 +3488,17 @@ function TeacherPayrollCard({ data, setData, teacher, year, month, readOnly }) {
 
 function PayrollView({ data, setData, readOnly }) {
   const PAYROLL_START = { year: 2026, month: 8 }; // Septembre 2026 (mois 0-indexé)
-  const [year, setYear] = useState(PAYROLL_START.year);
-  const [month, setMonth] = useState(PAYROLL_START.month);
+  // Mois affiché à l'ouverture : le mois en cours (sans jamais descendre sous le début de la paie).
+  const initialMonth = (() => {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = now.getMonth();
+    return y > PAYROLL_START.year || (y === PAYROLL_START.year && m >= PAYROLL_START.month)
+      ? { year: y, month: m }
+      : PAYROLL_START;
+  })();
+  const [year, setYear] = useState(initialMonth.year);
+  const [month, setMonth] = useState(initialMonth.month);
 
   const isAtStart = year === PAYROLL_START.year && month === PAYROLL_START.month;
 
@@ -3740,15 +3741,76 @@ function studentAttendanceByCourse(data, student) {
     .map((course) => {
       let present = 0;
       let absent = 0;
+      const presentDates = [];
+      const absentDates = [];
       Object.entries(data.attendance).forEach(([key, rec]) => {
         if (!key.startsWith(course.id + "|")) return;
+        const date = key.slice(course.id.length + 1);
         const status = (rec.marks || {})[student.id];
-        if (status === "present") present++;
-        else if (status === "absent") absent++;
+        if (status === "present") {
+          present++;
+          presentDates.push(date);
+        } else if (status === "absent") {
+          absent++;
+          absentDates.push(date);
+        }
       });
+      // Dates triées de la plus récente à la plus ancienne
+      presentDates.sort().reverse();
+      absentDates.sort().reverse();
       const total = present + absent;
-      return { course, present, absent, total, rate: total ? Math.round((present / total) * 100) : null };
+      return { course, present, absent, total, rate: total ? Math.round((present / total) * 100) : null, presentDates, absentDates };
     });
+}
+
+// Une ligne « cours » de la fiche élève : barre de présence + détail des dates (dépliable / repliable).
+function StudentCourseAttendance({ course, present, absent, total, rate, presentDates, absentDates }) {
+  const [open, setOpen] = useState(false);
+  const fmt = (d) => new Date(d + "T00:00:00").toLocaleDateString("fr-FR", { weekday: "short", day: "2-digit", month: "short", year: "numeric" });
+  return (
+    <div className="mb-3 last:mb-0">
+      <StatBar
+        label={`${course.name} (${course.day})`}
+        value={rate ?? 0}
+        max={100}
+        color={course.color}
+        displayValue={rate === null ? "—" : `${rate}%`}
+        sub={total ? `${present} présence(s) · ${absent} absence(s) sur ${total} appel(s)` : "Pas encore d'appel enregistré"}
+      />
+      {total > 0 && (
+        <button onClick={() => setOpen(!open)} className="mt-1 flex items-center gap-1 text-xs text-[#A79FC0] hover:text-[#F5F1FA]">
+          {open ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+          {open ? "Masquer le détail des dates" : "Voir le détail des dates"}
+        </button>
+      )}
+      {open && (
+        <div className="mt-2 space-y-2 rounded-md border border-white/10 bg-[#100D18] p-2">
+          <div>
+            <span className="mb-1 block text-[10px] uppercase tracking-[0.14em] text-[#4ADE80]">Présences ({present})</span>
+            <div className="flex flex-wrap gap-1">
+              {presentDates.map((d) => (
+                <span key={d} className="rounded-full border border-[#4ADE80]/30 bg-[#4ADE80]/10 px-2 py-0.5 text-[11px] text-[#4ADE80]">
+                  {fmt(d)}
+                </span>
+              ))}
+              {presentDates.length === 0 && <span className="text-xs text-[#5D5670]">Aucune</span>}
+            </div>
+          </div>
+          <div>
+            <span className="mb-1 block text-[10px] uppercase tracking-[0.14em] text-[#FF6B6B]">Absences ({absent})</span>
+            <div className="flex flex-wrap gap-1">
+              {absentDates.map((d) => (
+                <span key={d} className="rounded-full border border-[#FF6B6B]/30 bg-[#FF6B6B]/10 px-2 py-0.5 text-[11px] text-[#FF6B6B]">
+                  {fmt(d)}
+                </span>
+              ))}
+              {absentDates.length === 0 && <span className="text-xs text-[#5D5670]">Aucune</span>}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 // Graphique à barres (SVG fait main, pas de dépendance externe) : présences par semaine pour un cours.
