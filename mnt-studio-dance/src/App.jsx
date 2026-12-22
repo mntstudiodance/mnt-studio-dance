@@ -483,6 +483,11 @@ function rateForCourse(teacher, course) {
 }
 
 // Calcule le détail de paie d'un professeur pour un mois donné.
+// Vrai si ce professeur a effectué au moins un remplacement (quel que soit le mois).
+function teacherHasSubstitution(data, teacherId) {
+  return Object.values(data.payrollSubstitutions || {}).some((v) => v && v.teacherId === teacherId);
+}
+
 function computeTeacherPayroll(data, teacher, year, month) {
   const weeks = getMonthWeeks(year, month);
   const myCourses = data.courses.filter((c) => courseHasTeacher(c, teacher.id));
@@ -500,6 +505,10 @@ function computeTeacherPayroll(data, teacher, year, month) {
       const makeupKey = `${course.id}|${dateStr}`;
       const isMakeup = !!data.payrollMakeups?.[makeupKey];
       const holidayLabel = schoolHolidayLabel(data.schoolHolidays, dateStr) || publicHolidayLabel(dateStr);
+
+      // Cours assuré par un remplaçant : le titulaire n'est pas payé pour cette date.
+      const sub = data.payrollSubstitutions?.[makeupKey];
+      if (sub && sub.fromTeacherId === teacher.id) return { date: dateStr, status: "remplace", amount: 0, holidayLabel: null, sub };
 
       const absent = data.teacherAbsences.some((a) => a.teacherId === teacher.id && a.courseId === course.id && a.date === dateStr);
       if (absent) return { date: dateStr, status: "absence", amount: 0, holidayLabel: null };
@@ -520,11 +529,25 @@ function computeTeacherPayroll(data, teacher, year, month) {
     const total = cells.reduce((sum, c) => sum + c.amount, 0);
     return { course, cells, total };
   });
-  const weekTotals = weeks.map((_, wi) => rows.reduce((sum, r) => sum + r.cells[wi].amount, 0));
+  // Remplacements effectués PAR ce professeur ce mois-ci (montant saisi manuellement).
+  const monthPrefix = `${year}-${String(month + 1).padStart(2, "0")}`;
+  const subs = Object.entries(data.payrollSubstitutions || {})
+    .filter(([, v]) => v && v.teacherId === teacher.id)
+    .map(([key, v]) => {
+      const [courseId, date] = key.split("|");
+      return { key, courseId, date, amount: Number(v.amount) || 0, fromTeacherId: v.fromTeacherId, course: data.courses.find((c) => c.id === courseId) };
+    })
+    .filter((s) => s.course && s.date && s.date.slice(0, 7) === monthPrefix)
+    .map((s) => ({ ...s, weekIndex: weeks.findIndex((w) => s.date >= ymd(w.weekStart) && s.date <= ymd(w.weekEnd)) }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  const subsTotal = subs.reduce((sum, s) => sum + s.amount, 0);
+  const weekTotals = weeks.map(
+    (_, wi) => rows.reduce((sum, r) => sum + r.cells[wi].amount, 0) + subs.filter((s) => s.weekIndex === wi).reduce((sum, s) => sum + s.amount, 0)
+  );
   const hasWorkedThisMonth = rows.some((r) => r.cells.some((c) => c.status === "worked" || c.status === "makeup"));
   const fixedAllowance = hasWorkedThisMonth ? Number(teacher.indemniteFixe) || 0 : 0;
-  const grandTotal = rows.reduce((sum, r) => sum + r.total, 0) + fixedAllowance;
-  return { weeks, rows, weekTotals, fixedAllowance, hasWorkedThisMonth, grandTotal };
+  const grandTotal = rows.reduce((sum, r) => sum + r.total, 0) + fixedAllowance + subsTotal;
+  return { weeks, rows, subs, subsTotal, weekTotals, fixedAllowance, hasWorkedThisMonth, grandTotal };
 }
 
 /* ------------------------------ Données de départ ------------------------ */
@@ -666,6 +689,7 @@ function defaultData() {
     payrollExclusions: {},
     payrollMakeups: {},
     payrollManualAbsences: {},
+    payrollSubstitutions: {},
     schoolHolidays: defaultSchoolHolidays(),
     transmittedNotes: [],
   };
@@ -690,6 +714,7 @@ function migrateData(d) {
   if (!d.payrollExclusions) d.payrollExclusions = {};
   if (!d.payrollMakeups) d.payrollMakeups = {};
   if (!d.payrollManualAbsences) d.payrollManualAbsences = {};
+  if (!d.payrollSubstitutions) d.payrollSubstitutions = {};
   if (!d.schoolHolidays) d.schoolHolidays = defaultSchoolHolidays();
   if (!d.transmittedNotes) d.transmittedNotes = [];
   if (d.teachers) {
@@ -1328,7 +1353,7 @@ function AdminApp({ data, setData, onLogout, actorOverride }) {
       {page === "courses" && <ManageCourses data={data} setData={setData} />}
       {page === "teachers" && <ManageTeachers data={data} setData={setData} />}
       {page === "staff" && <ManageStaff data={data} setData={setData} />}
-      {page === "payroll" && <PayrollView data={data} setData={setData} />}
+      {page === "payroll" && <PayrollView data={data} setData={setData} canSubstitute />}
       {page === "teacherAbsences" && <TeacherAbsencesAdmin data={data} setData={setData} />}
       {page === "notes" && <TransmittedNotesAdmin data={data} setData={setData} />}
       {page === "attendance" && (
@@ -3298,17 +3323,127 @@ const STATUS_INFO = {
   makeup: { label: null, color: "#FFC857" },
   absence: { label: "Absence signalée", color: "#FF6B6B" },
   absence_manuelle: { label: "Absent (non signalé)", color: "#FF6B6B" },
+  remplace: { label: "Remplacé", color: "#C084FC" },
   excluded: { label: "Non compté", color: "#5D5670" },
   holiday: { label: "Vacances scolaires", color: "#60A5FA" },
   none: { label: "—", color: "#5D5670" },
 };
 
-function TeacherPayrollCard({ data, setData, teacher, year, month, readOnly }) {
+function SubstitutionEditor({ data, setData, teacher, payroll, nameOf }) {
+  const [courseId, setCourseId] = useState("");
+  const [date, setDate] = useState("");
+  const [subId, setSubId] = useState("");
+  const [amount, setAmount] = useState("");
+  const row = payroll.rows.find((r) => r.course.id === courseId);
+  const dates = row ? row.cells.filter((c) => c.date && !["none", "holiday", "makeup", "remplace"].includes(c.status)) : [];
+  const existing = [];
+  payroll.rows.forEach((r) =>
+    r.cells.forEach((c) => {
+      if (c.status === "remplace") existing.push({ course: r.course, date: c.date, sub: c.sub, key: `${r.course.id}|${c.date}` });
+    })
+  );
+  const fmt = (d) => new Date(d + "T00:00:00").toLocaleDateString("fr-FR", { weekday: "short", day: "2-digit", month: "2-digit" });
+  const amt = Number(String(amount).replace(",", "."));
+  const canAdd = courseId && date && subId && String(amount).trim() !== "" && amt >= 0;
+
+  const add = () => {
+    if (!canAdd) return;
+    const key = `${courseId}|${date}`;
+    setData({
+      ...data,
+      payrollSubstitutions: {
+        ...(data.payrollSubstitutions || {}),
+        [key]: { teacherId: subId, amount: Math.round(amt * 100) / 100, fromTeacherId: teacher.id },
+      },
+    });
+    setCourseId("");
+    setDate("");
+    setSubId("");
+    setAmount("");
+  };
+  const remove = (key) => {
+    const next = { ...(data.payrollSubstitutions || {}) };
+    delete next[key];
+    setData({ ...data, payrollSubstitutions: next });
+  };
+
+  return (
+    <div className="mt-4 rounded-lg border border-[#C084FC]/30 bg-[#C084FC]/5 p-3">
+      <div className="mb-2 text-xs font-medium uppercase tracking-[0.1em] text-[#C084FC]">Remplacement par un autre professeur</div>
+      <p className="mb-3 text-xs text-[#A79FC0]">
+        {teacher.name} n'est pas payé pour la date choisie (0 €). Le remplaçant est payé du montant saisi, qui apparaît dans sa propre ligne.
+      </p>
+      {existing.length > 0 && (
+        <ul className="mb-3 space-y-1.5">
+          {existing.map((e) => (
+            <li key={e.key} className="flex flex-wrap items-center justify-between gap-2 rounded bg-white/5 px-2.5 py-1.5 text-xs">
+              <span>
+                {e.course.name} · {fmt(e.date)} → <strong>{nameOf(e.sub.teacherId)}</strong> ({centsEuro(e.sub.amount)})
+              </span>
+              <button onClick={() => remove(e.key)} className="text-[#FF6B6B] hover:underline">
+                Annuler le remplacement
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="grid gap-2 sm:grid-cols-2">
+        <select
+          className={inputCls}
+          value={courseId}
+          onChange={(e) => {
+            setCourseId(e.target.value);
+            setDate("");
+          }}
+        >
+          <option value="">— Cours remplacé —</option>
+          {payroll.rows.map((r) => (
+            <option key={r.course.id} value={r.course.id}>
+              {r.course.name} ({r.course.day})
+            </option>
+          ))}
+        </select>
+        <select className={inputCls} value={date} onChange={(e) => setDate(e.target.value)} disabled={!courseId}>
+          <option value="">— Date du cours —</option>
+          {dates.map((c) => (
+            <option key={c.date} value={c.date}>
+              {fmt(c.date)}
+            </option>
+          ))}
+        </select>
+        <select className={inputCls} value={subId} onChange={(e) => setSubId(e.target.value)}>
+          <option value="">— Professeur remplaçant —</option>
+          {sortTeachers(data.teachers.filter((t) => t.id !== teacher.id)).map((t) => (
+            <option key={t.id} value={t.id}>
+              {t.name}
+            </option>
+          ))}
+        </select>
+        <input
+          className={inputCls}
+          type="text"
+          inputMode="decimal"
+          placeholder="Montant payé au remplaçant (€)"
+          value={amount}
+          onChange={(e) => setAmount(e.target.value)}
+        />
+      </div>
+      <div className="mt-2">
+        <Button onClick={add} disabled={!canAdd}>
+          Enregistrer le remplacement
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function TeacherPayrollCard({ data, setData, teacher, year, month, readOnly, canSubstitute }) {
   const [open, setOpen] = useState(false);
   const payroll = computeTeacherPayroll(data, teacher, year, month);
   const myCourses = data.courses.filter((c) => courseHasTeacher(c, teacher.id));
+  const nameOf = (id) => data.teachers.find((t) => t.id === id)?.name || "?";
 
-  if (myCourses.length === 0 && !(Number(teacher.indemniteFixe) > 0)) return null;
+  if (myCourses.length === 0 && payroll.subs.length === 0 && !(Number(teacher.indemniteFixe) > 0)) return null;
 
   // Cycle à 3 états (hors vacances) : Payé → Non compté → Absent (non signalé) → Payé.
   // Réservé à l'admin/Dounya/Mike (readOnly=false pour ces comptes uniquement).
@@ -3340,7 +3475,7 @@ function TeacherPayrollCard({ data, setData, teacher, year, month, readOnly }) {
   };
 
   const cellClick = (courseId, cell) => {
-    if (cell.status === "absence" || cell.status === "none") return;
+    if (cell.status === "absence" || cell.status === "none" || cell.status === "remplace") return;
     if (cell.status === "holiday" || cell.status === "makeup") {
       toggleMakeup(courseId, cell.date);
     } else {
@@ -3351,12 +3486,14 @@ function TeacherPayrollCard({ data, setData, teacher, year, month, readOnly }) {
   const cellDisabled = (cell) =>
     cell.status === "absence" ||
     cell.status === "none" ||
+    cell.status === "remplace" ||
     ((cell.status === "worked" || cell.status === "excluded" || cell.status === "absence_manuelle") && readOnly);
 
   const NEXT_LABEL = { worked: "non compté", excluded: "absent (non signalé)", absence_manuelle: "de nouveau payé" };
 
   const cellTitle = (cell) => {
     if (cell.status === "absence") return "Absence signalée par le professeur (non modifiable ici)";
+    if (cell.status === "remplace") return `Remplacé par ${nameOf(cell.sub.teacherId)} (${centsEuro(cell.sub.amount)}) — modifiable dans « Remplacement » ci-dessous`;
     if (cell.status === "holiday") return `${cell.holidayLabel} — cliquer pour ajouter un cours de rattrapage`;
     if (cell.status === "makeup") return "Cours de rattrapage pendant les vacances — cliquer pour annuler";
     if (readOnly) return "";
@@ -3427,12 +3564,35 @@ function TeacherPayrollCard({ data, setData, teacher, year, month, readOnly }) {
                             ? centsEuro(cell.amount)
                             : cell.status === "holiday"
                             ? cell.holidayLabel
+                            : cell.status === "remplace"
+                            ? `Remplacé · ${nameOf(cell.sub.teacherId)}`
                             : STATUS_INFO[cell.status].label}
                         </button>
                       )}
                     </td>
                   ))}
                   <td className="py-2 pl-3 text-right font-medium">{centsEuro(total)}</td>
+                </tr>
+              ))}
+              {payroll.subs.map((s) => (
+                <tr key={s.key} className="border-b border-white/5">
+                  <td className="py-2 pr-3">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: s.course.color }} />
+                      {s.course.name}
+                    </span>
+                    <div className="text-xs text-[#C084FC]">Remplacement de {nameOf(s.fromTeacherId)}</div>
+                  </td>
+                  <td className="py-2 pr-3 text-xs text-[#A79FC0]">
+                    {new Date(s.date + "T00:00:00").toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" })}
+                    <div className="text-[10px] text-[#C084FC]">montant saisi</div>
+                  </td>
+                  {payroll.weeks.map((_, i) => (
+                    <td key={i} className="py-2 px-2 text-right">
+                      {i === s.weekIndex ? <span style={{ color: "#C084FC" }}>{centsEuro(s.amount)}</span> : <span className="text-[#5D5670]">—</span>}
+                    </td>
+                  ))}
+                  <td className="py-2 pl-3 text-right font-medium">{centsEuro(s.amount)}</td>
                 </tr>
               ))}
               {payroll.fixedAllowance > 0 && (
@@ -3480,13 +3640,16 @@ function TeacherPayrollCard({ data, setData, teacher, year, month, readOnly }) {
             {!readOnly &&
               " Cliquez sur un montant pour le faire passer par Payé → Non compté → Absent (non signalé) → Payé, selon la situation."}
           </p>
+          {!readOnly && canSubstitute && myCourses.length > 0 && (
+            <SubstitutionEditor data={data} setData={setData} teacher={teacher} payroll={payroll} nameOf={nameOf} />
+          )}
         </div>
       )}
     </Card>
   );
 }
 
-function PayrollView({ data, setData, readOnly }) {
+function PayrollView({ data, setData, readOnly, canSubstitute }) {
   const PAYROLL_START = { year: 2026, month: 8 }; // Septembre 2026 (mois 0-indexé)
   // Mois affiché à l'ouverture : le mois en cours (sans jamais descendre sous le début de la paie).
   const initialMonth = (() => {
@@ -3518,7 +3681,7 @@ function PayrollView({ data, setData, readOnly }) {
   };
 
   const teachersWithCourses = sortTeachers(
-    data.teachers.filter((t) => data.courses.some((c) => courseHasTeacher(c, t.id)) || Number(t.indemniteFixe) > 0)
+    data.teachers.filter((t) => data.courses.some((c) => courseHasTeacher(c, t.id)) || Number(t.indemniteFixe) > 0 || teacherHasSubstitution(data, t.id))
   );
   const monthGrandTotal = teachersWithCourses.reduce((sum, t) => sum + computeTeacherPayroll(data, t, year, month).grandTotal, 0);
 
@@ -3526,6 +3689,7 @@ function PayrollView({ data, setData, readOnly }) {
     if (cell.status === "none") return "—";
     if (cell.status === "worked" || cell.status === "makeup") return centsEuro(cell.amount);
     if (cell.status === "holiday") return cell.holidayLabel;
+    if (cell.status === "remplace") return `Remplacé par ${data.teachers.find((x) => x.id === cell.sub.teacherId)?.name || "?"}`;
     return STATUS_INFO[cell.status].label;
   };
 
@@ -3533,7 +3697,7 @@ function PayrollView({ data, setData, readOnly }) {
     const sections = teachersWithCourses
       .map((t) => {
         const payroll = computeTeacherPayroll(data, t, year, month);
-        if (payroll.rows.length === 0 && payroll.fixedAllowance === 0 && !(Number(t.indemniteFixe) > 0)) return "";
+        if (payroll.rows.length === 0 && payroll.subs.length === 0 && payroll.fixedAllowance === 0 && !(Number(t.indemniteFixe) > 0)) return "";
         const weekHeaders = payroll.weeks
           .map(
             (w) =>
@@ -3554,6 +3718,19 @@ function PayrollView({ data, setData, readOnly }) {
             </tr>`
           )
           .join("");
+        const subsHtml = payroll.subs
+          .map(
+            (s) => `
+            <tr>
+              <td>${s.course.name} (${s.course.day}) — remplacement de ${data.teachers.find((x) => x.id === s.fromTeacherId)?.name || "?"}, le ${new Date(
+              s.date + "T00:00:00"
+            ).toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" })}</td>
+              <td>montant saisi</td>
+              ${payroll.weeks.map((_, i) => `<td>${i === s.weekIndex ? centsEuro(s.amount) : "—"}</td>`).join("")}
+              <td><strong>${centsEuro(s.amount)}</strong></td>
+            </tr>`
+          )
+          .join("");
         const allowanceRow =
           payroll.fixedAllowance > 0
             ? `<tr><td colspan="2">Indemnité fixe mensuelle</td>${payroll.weeks.map(() => "<td>—</td>").join("")}<td><strong>${centsEuro(
@@ -3567,7 +3744,7 @@ function PayrollView({ data, setData, readOnly }) {
           <h2>${t.name} — Total : ${centsEuro(payroll.grandTotal)}</h2>
           <table>
             <thead><tr><th>Cours</th><th>Tarif</th>${weekHeaders}<th>Total</th></tr></thead>
-            <tbody>${rowsHtml}${allowanceRow}${totalsRow}</tbody>
+            <tbody>${rowsHtml}${subsHtml}${allowanceRow}${totalsRow}</tbody>
           </table>
         `;
       })
@@ -3623,7 +3800,7 @@ function PayrollView({ data, setData, readOnly }) {
 
       <div className="space-y-3">
         {teachersWithCourses.map((t) => (
-          <TeacherPayrollCard key={t.id} data={data} setData={setData} teacher={t} year={year} month={month} readOnly={readOnly} />
+          <TeacherPayrollCard key={t.id} data={data} setData={setData} teacher={t} year={year} month={month} readOnly={readOnly} canSubstitute={canSubstitute} />
         ))}
         {teachersWithCourses.length === 0 && <p className="text-sm text-[#5D5670]">Aucun professeur avec un cours assigné.</p>}
       </div>
@@ -4066,7 +4243,7 @@ function StatisticsView({ data, isAdmin = false }) {
     pm = PAYROLL_START.month;
   }
   const teachersForPayroll = data.teachers.filter(
-    (t) => data.courses.some((c) => courseHasTeacher(c, t.id)) || Number(t.indemniteFixe) > 0
+    (t) => data.courses.some((c) => courseHasTeacher(c, t.id)) || Number(t.indemniteFixe) > 0 || teacherHasSubstitution(data, t.id)
   );
   const monthPayrollTotal = teachersForPayroll.reduce((sum, t) => sum + computeTeacherPayroll(data, t, py, pm).grandTotal, 0);
 
