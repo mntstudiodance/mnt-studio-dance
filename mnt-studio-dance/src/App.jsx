@@ -4888,6 +4888,7 @@ function StaffApp({ data, setData, staffId, onLogout }) {
   const [page, setPage] = useState("roll");
   const staffMember = data.staff.find((s) => s.id === staffId);
   const isMike = nameMatches(staffMember?.name, "Mike");
+  const isAicha = nameMatches(staffMember?.name, "Aicha") || nameMatches(staffMember?.name, "Aïcha");
   // Par défaut, tout compte staff (nouveau compris) applique les mêmes règles que Aïcha/Tatiana :
   // les statistiques sensibles (nombre total d'élèves, taux de présence...) restent masquées.
   // Seul Mike, qui a des droits élargis (Statistiques, Professeurs, Salaires...), les voit.
@@ -4940,7 +4941,7 @@ function StaffApp({ data, setData, staffId, onLogout }) {
         />
       )}
       {page === "planning" && <Dashboard data={data} showSynthese={isMike} hideSensitiveStats={hideSensitiveStats} />}
-      {page === "students" && <ManageStudents data={data} setData={setData} readOnly showAttendanceStats={isMike} />}
+      {page === "students" && <ManageStudents data={data} setData={setData} readOnly showAttendanceStats={isMike || isAicha} />}
       {page === "unpaid" && <UnpaidStudentsView data={data} setData={setData} readOnly />}
       {page === "statistics" && isMike && <StatisticsView data={data} />}
       {page === "teachers" && isMike && <ManageTeachers data={data} setData={setData} />}
